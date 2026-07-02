@@ -48,31 +48,54 @@ deterministic conversational control while still getting Workflow's
 Do all of this before round 1. If any check fails, **stop and report** — do not
 start the loop.
 
-1. **Detect stacks and commands.** Inspect the repo to choose reviewer agents
-   and the gate command. Defaults for common repos:
+1. **Detect the stacks.** Work out which languages/frameworks the repo actually
+   contains — don't assume. Look for manifest and lockfiles at the repo root and
+   in sub-packages (monorepos are common), e.g.:
 
-   | Stack signal | Reviewer agents (`agentType`) | Gate command |
+   | Signal (any of) | Stack | Reviewer agents (`agentType`) |
    |---|---|---|
-   | Python / FastAPI (`pyproject.toml`, `app/`) | `python-reviewer`, `fastapi-reviewer` | `uv run pytest` (or `pytest`) |
-   | Next.js / React / TS (`package.json`, `.tsx`) | `typescript-reviewer`, `react-reviewer` | `npm run build && npm test` (skip test if no runner) |
-   | Go | `go-reviewer` | `go build ./... && go test ./...` |
-   | Any repo | `code-reviewer`, `security-reviewer`, `silent-failure-hunter` (always include these three) | — |
+   | `pyproject.toml`, `requirements*.txt`, `setup.py`, `*.py` | Python | `python-reviewer` (+ `fastapi-reviewer` / `django-reviewer` if that framework is imported) |
+   | `package.json`, `tsconfig.json`, `*.ts` | TS/JS | `typescript-reviewer` (+ `react-reviewer` if `.tsx`/React, `vue-reviewer` if `.vue`) |
+   | `go.mod`, `*.go` | Go | `go-reviewer` |
+   | `Cargo.toml`, `*.rs` | Rust | `rust-reviewer` |
+   | `pom.xml`, `build.gradle`, `*.java` | Java | `java-reviewer` |
+   | `*.csproj`, `*.cs` | C# | `csharp-reviewer` |
+   | `CMakeLists.txt`, `*.cpp`/`*.h` | C++ | `cpp-reviewer` |
+   | `*.rb`, `Gemfile` | Ruby | (no dedicated agent → use `code-reviewer`) |
+   | `composer.json`, `*.php` | PHP | `php-reviewer` |
+   | `*.swift` / `*.kt` | Swift / Kotlin | `swift-reviewer` / `kotlin-reviewer` |
 
-   For **this repo (apt-hunter)** the gate is:
-   ```bash
-   cd backend && ~/.local/bin/uv run pytest          # backend
-   cd frontend && npm run build                       # frontend
-   ```
+   **Always** add these three regardless of stack: `code-reviewer`,
+   `security-reviewer`, `silent-failure-hunter`. If a language above has no
+   dedicated reviewer installed, fall back to `code-reviewer` for that area.
+   Only include an agent type that is actually available in this environment.
 
-2. **Confirm the tree is green.** Run the full gate. If the repo is **already
-   red**, stop and tell the user — the loop cannot distinguish pre-existing
-   failures from regressions it caused.
+2. **Determine the gate command.** The gate is the repo's own build + test. Do
+   not hardcode it — derive it from the repo and, when unsure, ask the user to
+   confirm. Detection order per stack:
+   - **Scripts first** — a `Makefile` target (`make test`/`make check`), a
+     `package.json` `"scripts"` (`test`, `build`, `lint`), `just`/`task`/`tox`
+     recipes, or a documented command in `README`/`CONTRIBUTING`/`CLAUDE.md`.
+   - **Otherwise the stack default** — e.g. `pytest`, `npm test && npm run build`,
+     `go build ./... && go test ./...`, `cargo build && cargo test`,
+     `mvn -q verify`, `dotnet build && dotnet test`.
+   - **Monorepo** — assemble the per-package commands (e.g. a backend test cmd +
+     a frontend build cmd) and run all of them; a red result in any is red.
+   - Respect the repo's toolchain (a pinned package manager, a venv/`uv`, a
+     container). If no runnable build/test exists at all, **stop and tell the
+     user** — this loop's safety depends on a real gate.
 
-3. **Confirm a clean-ish working tree.** Warn if there are uncommitted changes
-   that aren't part of what the user wants hardened; the GATE's revert uses
-   `git reset --hard`, which would discard them.
+   Record the resolved command(s) as `GATE`.
 
-4. **Choose the working branch.** The one hard rule is *never commit to the
+3. **Confirm the tree is green.** Run `GATE`. If the repo is **already red**,
+   stop and tell the user — the loop cannot distinguish pre-existing failures
+   from regressions it caused.
+
+4. **Confirm a clean-ish working tree.** Warn if there are uncommitted changes
+   that aren't part of what the user wants hardened; the GATE's revert would
+   discard them.
+
+5. **Choose the working branch.** The one hard rule is *never commit to the
    default branch*. Otherwise, prefer the branch you are already on so fixes
    travel with the work in progress:
    ```bash
@@ -104,25 +127,39 @@ round       = 0
 summary     = []   # per-round { raised, confirmed, fixed, gate } for the final report
 ```
 
-Build the `reviewers` array from Step 0 detection. Each entry partitions the
-review by **directory or dimension** and names the agent that should review it:
+Build the `reviewers` array **from the Step 0 stack detection** — one entry per
+meaningful code area or review dimension. Partition by the directories that
+actually exist in *this* repo (each language's source root, or per-package in a
+monorepo) plus the three always-on cross-cutting dimensions. Point each area at
+the language reviewer detected for it; use `code-reviewer` where no dedicated
+agent exists.
+
+The array below is only an **illustration** of the shape — a hypothetical repo
+with a Python service and a TS/React web app. Replace the areas, paths, and
+agent types with whatever Step 0 found for the repo you are actually hardening:
 
 ```js
+// ILLUSTRATIVE — regenerate from Step 0 detection for the real repo.
 reviewers = [
-  { area: 'backend',   agentType: 'python-reviewer',
-    prompt: 'Review backend/app/ for correctness, type, and API bugs. ...' },
-  { area: 'fastapi',   agentType: 'fastapi-reviewer',
-    prompt: 'Review the FastAPI app for async/DI/Pydantic/security issues. ...' },
-  { area: 'security',  agentType: 'security-reviewer',
+  // one entry per detected language/source root:
+  { area: '<py-src-root>',  agentType: '<python-reviewer|django-reviewer|fastapi-reviewer>',
+    prompt: 'Review <py-src-root>/ for correctness, type, and API bugs. ...' },
+  { area: '<web-src-root>', agentType: '<typescript-reviewer|react-reviewer|vue-reviewer>',
+    prompt: 'Review <web-src-root>/ for type safety, async, and component bugs. ...' },
+  // ...add one per additional detected stack (go-reviewer, rust-reviewer, ...)
+
+  // three always-on dimensions, scoped to the whole repo:
+  { area: 'security', agentType: 'security-reviewer',
     prompt: 'Review the whole repo for OWASP/secret/injection issues. ...' },
-  { area: 'silent',    agentType: 'silent-failure-hunter',
+  { area: 'silent',   agentType: 'silent-failure-hunter',
     prompt: 'Review the whole repo for swallowed errors and bad fallbacks. ...' },
-  { area: 'frontend',  agentType: 'typescript-reviewer',
-    prompt: 'Review frontend/src/ for type safety and async correctness. ...' },
-  { area: 'react',     agentType: 'react-reviewer',
-    prompt: 'Review frontend/src/ React components for hook/render/a11y bugs. ...' },
+  { area: 'general',  agentType: 'code-reviewer',
+    prompt: 'Review the whole repo for general quality, correctness, and maintainability bugs. ...' },
 ]
 ```
+
+For a large repo, split a single language root into several areas by
+subdirectory so no one reviewer is handed too much to read at once.
 
 Every reviewer prompt MUST end with: *"Flag only real, shipping source code.
 Ignore generated files, lockfiles, vendored deps, and build output. Return each
@@ -152,7 +189,7 @@ While `round < 8` **and** `cleanRounds < 2`:
    Sequential edits are fine; only reach for `isolation: 'worktree'` fix agents
    if you genuinely fix many independent files in parallel.
 
-6. **GATE** — run the full build + test command from Step 0.
+6. **GATE** — run `GATE` (the build + test command(s) resolved in Step 0.2).
    - **Green** → keep the changes.
    - **Red** → revert this round only and record `gate: reverted`:
      ```bash
